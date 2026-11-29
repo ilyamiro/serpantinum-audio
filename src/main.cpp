@@ -1,5 +1,6 @@
 #include <fcntl.h>
 #include <pipewire/extensions/metadata.h>
+#include <pipewire/filter.h>
 #include <pipewire/pipewire.h>
 #include <poll.h>
 #include <spa/param/audio/format-utils.h>
@@ -8,6 +9,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -25,7 +27,7 @@
 #include "control.h"
 #include "dsp/chain.h"
 #include "exclude.h"
-#include "ring.h"
+#include "ports.h"
 #include "visualizer_cli.h"
 
 #ifndef SA_VERSION
@@ -40,9 +42,8 @@ constexpr const char* kConfiguredKey = "default.configured.audio.sink";
 constexpr const char* kResolvedKey = "default.audio.sink";
 constexpr const char* kTargetObjectKey = "target.object";
 constexpr const char* kTargetNodeKey = "target.node";
-constexpr uint32_t kRate = 48000;
-constexpr uint32_t kChannels = 2;
-constexpr uint32_t kStride = sizeof(float) * kChannels;
+constexpr uint32_t kDefaultRate = 48000;
+constexpr uint32_t kMaxBlockFrames = 32768;
 
 std::string envOr(const char* name, const std::string& fallback) {
     const char* v = std::getenv(name);
@@ -116,7 +117,7 @@ bool request(const std::string& line, std::string& reply) {
 
 class Daemon {
 public:
-    Daemon() : ring_(1 << 15) {}
+    Daemon() : work_(kMaxBlockFrames * 2) {}
 
     int run() {
         std::string reply;
@@ -142,7 +143,8 @@ public:
         }
         pw_core_add_listener(core_, &coreListener_, &coreEventsTable(), this);
 
-        chain_.setSampleRate(kRate);
+        chain_.setSampleRate(kDefaultRate);
+        sampleRate_ = kDefaultRate;
         loadState();
         pushParams();
 
@@ -153,6 +155,7 @@ public:
         syncSeq_ = pw_core_sync(core_, PW_ID_CORE, 0);
 
         createSink();
+        createFilter();
 
         pw_main_loop_run(loop_);
 
@@ -181,6 +184,8 @@ private:
             pw_metadata_set_property(metadata_, PW_ID_CORE, kConfiguredKey, nullptr, nullptr);
         refreshTarget();
         for (auto& entry : streams_) route(entry.first);
+        syncInternalLinks();
+        syncOutputLinks();
     }
 
     static void onCoreError(void* data, uint32_t id, int, int res, const char* message) {
@@ -269,129 +274,316 @@ private:
         return "ok";
     }
 
-    static void onSinkProcess(void* data) { static_cast<Daemon*>(data)->captureCycle(); }
-    static void onOutProcess(void* data) { static_cast<Daemon*>(data)->playbackCycle(); }
+    static void onFilterProcess(void* data, spa_io_position* pos) { static_cast<Daemon*>(data)->process(pos); }
 
-    static void onStreamState(void* data, pw_stream_state, pw_stream_state state, const char* error) {
+    static void onFilterState(void* data, pw_filter_state, pw_filter_state state, const char* error) {
         (void)data;
-        if (state == PW_STREAM_STATE_ERROR) std::fprintf(stderr, "serpantinum-audio: stream error: %s\n", error);
+        if (state == PW_FILTER_STATE_ERROR) std::fprintf(stderr, "serpantinum-audio: filter error: %s\n", error);
     }
 
-    void captureCycle() {
-        pw_buffer* b = pw_stream_dequeue_buffer(sink_);
+    static void queueEmpty(void* port, pw_buffer* b) {
         if (!b) return;
-        spa_data& d = b->buffer->datas[0];
-        if (d.data && d.chunk) {
-            const uint32_t frames = d.chunk->size / kStride;
-            const bool empty = d.chunk->flags & SPA_CHUNK_FLAG_EMPTY;
-            const float* src = reinterpret_cast<const float*>(static_cast<const uint8_t*>(d.data) + d.chunk->offset);
-            if (ring_.push(empty ? nullptr : src, frames) < frames) overruns_.fetch_add(1, std::memory_order_relaxed);
+        if (b->buffer && b->buffer->n_datas > 0 && b->buffer->datas[0].chunk) {
+            spa_chunk* c = b->buffer->datas[0].chunk;
+            c->offset = 0;
+            c->stride = sizeof(float);
+            c->size = 0;
+            c->flags = SPA_CHUNK_FLAG_EMPTY;
         }
-        pw_stream_queue_buffer(sink_, b);
+        b->size = 0;
+        pw_filter_queue_buffer(port, b);
     }
 
-    void playbackCycle() {
-        pw_buffer* b = pw_stream_dequeue_buffer(out_);
-        if (!b) return;
-        spa_data& d = b->buffer->datas[0];
-        if (!d.data) {
-            pw_stream_queue_buffer(out_, b);
+    void process(spa_io_position* pos) {
+        if (!inFL_ || !inFR_ || !outFL_ || !outFR_) return;
+        if (pos && pos->clock.rate.denom >= 8000 && pos->clock.rate.denom <= 384000 &&
+            pos->clock.rate.denom != sampleRate_) {
+            sampleRate_ = pos->clock.rate.denom;
+            chain_.setSampleRate(sampleRate_);
+        }
+
+        pw_buffer* bInL = pw_filter_dequeue_buffer(inFL_);
+        pw_buffer* bInR = pw_filter_dequeue_buffer(inFR_);
+        pw_buffer* bOutL = pw_filter_dequeue_buffer(outFL_);
+        pw_buffer* bOutR = pw_filter_dequeue_buffer(outFR_);
+        if (!bInL || !bInR || !bOutL || !bOutR) {
+            if (bInL) pw_filter_queue_buffer(inFL_, bInL);
+            if (bInR) pw_filter_queue_buffer(inFR_, bInR);
+            queueEmpty(outFL_, bOutL);
+            queueEmpty(outFR_, bOutR);
             return;
         }
-        uint32_t frames = d.maxsize / kStride;
-        if (b->requested && b->requested < frames) frames = static_cast<uint32_t>(b->requested);
-        float* dst = static_cast<float*>(d.data);
 
-        if (!primed_ && ring_.available() >= frames) primed_ = true;
-        if (primed_) ring_.trim(frames * 4);
-        size_t got = primed_ ? ring_.pop(dst, frames) : 0;
-        if (primed_ && got < frames) underruns_.fetch_add(1, std::memory_order_relaxed);
-        if (got < frames) std::memset(dst + got * 2, 0, (frames - got) * kStride);
+        const spa_data& sL = bInL->buffer->datas[0];
+        const spa_data& sR = bInR->buffer->datas[0];
+        spa_data& dL = bOutL->buffer->datas[0];
+        spa_data& dR = bOutR->buffer->datas[0];
+        if (!sL.data || !sR.data || !sL.chunk || !sR.chunk || !dL.data || !dR.data || !dL.chunk || !dR.chunk) {
+            pw_filter_queue_buffer(inFL_, bInL);
+            pw_filter_queue_buffer(inFR_, bInR);
+            queueEmpty(outFL_, bOutL);
+            queueEmpty(outFR_, bOutR);
+            return;
+        }
+
+        const uint32_t offL = SPA_MIN(sL.chunk->offset, sL.maxsize);
+        const uint32_t offR = SPA_MIN(sR.chunk->offset, sR.maxsize);
+        const uint32_t nInL = SPA_MIN(sL.chunk->size, sL.maxsize - offL) / sizeof(float);
+        const uint32_t nInR = SPA_MIN(sR.chunk->size, sR.maxsize - offR) / sizeof(float);
+        const uint32_t maxOut = SPA_MIN(dL.maxsize, dR.maxsize) / sizeof(float);
+        const uint32_t frames = SPA_MIN(SPA_MAX(nInL, nInR), SPA_MIN(maxOut, kMaxBlockFrames));
+
+        if (frames == 0) {
+            pw_filter_queue_buffer(inFL_, bInL);
+            pw_filter_queue_buffer(inFR_, bInR);
+            queueEmpty(outFL_, bOutL);
+            queueEmpty(outFR_, bOutR);
+            return;
+        }
+
+        const bool emptyL = (sL.chunk->flags & SPA_CHUNK_FLAG_EMPTY) != 0;
+        const bool emptyR = (sR.chunk->flags & SPA_CHUNK_FLAG_EMPTY) != 0;
+        const float* pL = reinterpret_cast<const float*>(static_cast<const uint8_t*>(sL.data) + offL);
+        const float* pR = reinterpret_cast<const float*>(static_cast<const uint8_t*>(sR.data) + offR);
+        for (uint32_t i = 0; i < frames; ++i) {
+            work_[2 * i] = (!emptyL && i < nInL) ? pL[i] : 0.0f;
+            work_[2 * i + 1] = (!emptyR && i < nInR) ? pR[i] : 0.0f;
+        }
+        pw_filter_queue_buffer(inFL_, bInL);
+        pw_filter_queue_buffer(inFR_, bInR);
 
         if (hasPending_.load(std::memory_order_acquire) && paramLock_.try_lock()) {
             chain_.setParams(pending_);
             hasPending_.store(false, std::memory_order_release);
             paramLock_.unlock();
         }
-        chain_.process(dst, frames);
+        chain_.process(work_.data(), frames);
 
-        d.chunk->offset = 0;
-        d.chunk->stride = kStride;
-        d.chunk->size = frames * kStride;
-        pw_stream_queue_buffer(out_, b);
-    }
-
-    pw_properties* streamProps(const char* name, const char* description) {
-        pw_properties* p = pw_properties_new(PW_KEY_NODE_NAME, name, PW_KEY_NODE_DESCRIPTION, description,
-                                             PW_KEY_NODE_GROUP, "serpantinum-audio", PW_KEY_NODE_LINK_GROUP,
-                                             "serpantinum-audio", PW_KEY_AUDIO_CHANNELS, "2", PW_KEY_AUDIO_RATE, "48000",
-                                             "audio.position", "[ FL FR ]", PW_KEY_APP_NAME, "Serpantinum audio",
-                                             nullptr);
-        return p;
-    }
-
-    bool connectStream(pw_stream* stream, pw_direction dir) {
-        uint8_t buffer[1024];
-        spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof buffer);
-        spa_audio_info_raw info{};
-        info.format = SPA_AUDIO_FORMAT_F32;
-        info.rate = kRate;
-        info.channels = kChannels;
-        info.position[0] = SPA_AUDIO_CHANNEL_FL;
-        info.position[1] = SPA_AUDIO_CHANNEL_FR;
-        const spa_pod* params[1] = {spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info)};
-        return pw_stream_connect(stream, dir, PW_ID_ANY,
-                                 static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
-                                                              PW_STREAM_FLAG_RT_PROCESS),
-                                 params, 1) == 0;
+        float* oL = static_cast<float*>(dL.data);
+        float* oR = static_cast<float*>(dR.data);
+        for (uint32_t i = 0; i < frames; ++i) {
+            oL[i] = work_[2 * i];
+            oR[i] = work_[2 * i + 1];
+        }
+        dL.chunk->offset = 0;
+        dL.chunk->stride = sizeof(float);
+        dL.chunk->size = frames * sizeof(float);
+        dL.chunk->flags = 0;
+        dR.chunk->offset = 0;
+        dR.chunk->stride = sizeof(float);
+        dR.chunk->size = frames * sizeof(float);
+        dR.chunk->flags = 0;
+        bOutL->size = frames;
+        bOutR->size = frames;
+        pw_filter_queue_buffer(outFL_, bOutL);
+        pw_filter_queue_buffer(outFR_, bOutR);
     }
 
     void createSink() {
-        pw_properties* props = streamProps(kSinkName, "Serpantinum");
-        pw_properties_set(props, PW_KEY_MEDIA_CLASS, "Audio/Sink");
-        pw_properties_set(props, PW_KEY_NODE_VIRTUAL, "true");
-        pw_properties_set(props, PW_KEY_PRIORITY_SESSION, "0");
-        pw_properties_set(props, PW_KEY_MEDIA_NAME, "Serpantinum sink");
-        sinkEvents_ = {};
-        sinkEvents_.version = PW_VERSION_STREAM_EVENTS;
-        sinkEvents_.process = onSinkProcess;
-        sinkEvents_.state_changed = onStreamState;
-        sink_ = pw_stream_new(core_, kSinkName, props);
-        pw_stream_add_listener(sink_, &sinkListener_, &sinkEvents_, this);
-        if (!connectStream(sink_, PW_DIRECTION_INPUT)) std::fprintf(stderr, "serpantinum-audio: sink connect failed\n");
+        pw_properties* props = pw_properties_new(
+            "factory.name", "support.null-audio-sink",
+            PW_KEY_NODE_NAME, kSinkName,
+            PW_KEY_NODE_DESCRIPTION, "Serpantinum",
+            PW_KEY_MEDIA_CLASS, "Audio/Sink",
+            PW_KEY_NODE_VIRTUAL, "true",
+            PW_KEY_PRIORITY_SESSION, "0",
+            PW_KEY_MEDIA_NAME, "Serpantinum sink",
+            PW_KEY_APP_NAME, "Serpantinum audio",
+            PW_KEY_NODE_GROUP, "serpantinum-audio",
+            PW_KEY_NODE_LINK_GROUP, "serpantinum-audio",
+            PW_KEY_AUDIO_CHANNELS, "2",
+            "audio.position", "[ FL FR ]",
+            "monitor.passthrough", "true",
+            "monitor.channel-volumes", "true",
+            PW_KEY_OBJECT_LINGER, "false",
+            nullptr);
+        sinkProxy_ = static_cast<pw_proxy*>(
+            pw_core_create_object(core_, "adapter", PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, &props->dict, 0));
+        pw_properties_free(props);
+        if (!sinkProxy_) std::fprintf(stderr, "serpantinum-audio: sink create failed\n");
     }
 
-    void createOutput(const std::string& target) {
-        destroyOutput();
-        ring_.clear();
-        primed_ = false;
-        pw_properties* props = streamProps(kOutputName, "Serpantinum output");
-        pw_properties_set(props, PW_KEY_MEDIA_CLASS, "Stream/Output/Audio");
-        pw_properties_set(props, PW_KEY_MEDIA_TYPE, "Audio");
-        pw_properties_set(props, PW_KEY_MEDIA_CATEGORY, "Playback");
-        pw_properties_set(props, PW_KEY_MEDIA_ROLE, "Music");
-        pw_properties_set(props, PW_KEY_MEDIA_NAME, "Serpantinum output");
-        pw_properties_set(props, "target.object", target.c_str());
-        pw_properties_set(props, "node.dont-reconnect", "true");
-        pw_properties_set(props, "stream.dont-remix", "true");
-        outEvents_ = {};
-        outEvents_.version = PW_VERSION_STREAM_EVENTS;
-        outEvents_.process = onOutProcess;
-        outEvents_.state_changed = onStreamState;
-        out_ = pw_stream_new(core_, kOutputName, props);
-        pw_stream_add_listener(out_, &outListener_, &outEvents_, this);
-        if (!connectStream(out_, PW_DIRECTION_OUTPUT)) std::fprintf(stderr, "serpantinum-audio: output connect failed\n");
-        target_ = target;
-        publishTarget();
+    void createFilter() {
+        pw_properties* props = pw_properties_new(
+            PW_KEY_NODE_NAME, kOutputName,
+            PW_KEY_NODE_DESCRIPTION, "Serpantinum output",
+            PW_KEY_MEDIA_CLASS, "Filter/Audio",
+            PW_KEY_MEDIA_TYPE, "Audio",
+            PW_KEY_MEDIA_CATEGORY, "Filter",
+            PW_KEY_MEDIA_ROLE, "DSP",
+            PW_KEY_MEDIA_NAME, "Serpantinum output",
+            PW_KEY_APP_NAME, "Serpantinum audio",
+            PW_KEY_NODE_GROUP, "serpantinum-audio",
+            PW_KEY_NODE_LINK_GROUP, "serpantinum-audio",
+            PW_KEY_NODE_PASSIVE, "true",
+            nullptr);
+        filterEvents_ = {};
+        filterEvents_.version = PW_VERSION_FILTER_EVENTS;
+        filterEvents_.process = onFilterProcess;
+        filterEvents_.state_changed = onFilterState;
+        filter_ = pw_filter_new(core_, kOutputName, props);
+        if (!filter_) {
+            std::fprintf(stderr, "serpantinum-audio: filter create failed\n");
+            return;
+        }
+        pw_filter_add_listener(filter_, &filterListener_, &filterEvents_, this);
+        inFL_ = pw_filter_add_port(
+            filter_, PW_DIRECTION_INPUT, PW_FILTER_PORT_FLAG_MAP_BUFFERS, sizeof(int),
+            pw_properties_new(PW_KEY_FORMAT_DSP, "32 bit float mono audio", PW_KEY_PORT_NAME, "input_FL",
+                              PW_KEY_AUDIO_CHANNEL, "FL", nullptr),
+            nullptr, 0);
+        inFR_ = pw_filter_add_port(
+            filter_, PW_DIRECTION_INPUT, PW_FILTER_PORT_FLAG_MAP_BUFFERS, sizeof(int),
+            pw_properties_new(PW_KEY_FORMAT_DSP, "32 bit float mono audio", PW_KEY_PORT_NAME, "input_FR",
+                              PW_KEY_AUDIO_CHANNEL, "FR", nullptr),
+            nullptr, 0);
+        outFL_ = pw_filter_add_port(
+            filter_, PW_DIRECTION_OUTPUT, PW_FILTER_PORT_FLAG_MAP_BUFFERS, sizeof(int),
+            pw_properties_new(PW_KEY_FORMAT_DSP, "32 bit float mono audio", PW_KEY_PORT_NAME, "output_FL",
+                              PW_KEY_AUDIO_CHANNEL, "FL", nullptr),
+            nullptr, 0);
+        outFR_ = pw_filter_add_port(
+            filter_, PW_DIRECTION_OUTPUT, PW_FILTER_PORT_FLAG_MAP_BUFFERS, sizeof(int),
+            pw_properties_new(PW_KEY_FORMAT_DSP, "32 bit float mono audio", PW_KEY_PORT_NAME, "output_FR",
+                              PW_KEY_AUDIO_CHANNEL, "FR", nullptr),
+            nullptr, 0);
+        if (pw_filter_connect(filter_, PW_FILTER_FLAG_RT_PROCESS, nullptr, 0) != 0)
+            std::fprintf(stderr, "serpantinum-audio: filter connect failed\n");
     }
 
-    void destroyOutput() {
-        if (!out_) return;
-        spa_hook_remove(&outListener_);
-        pw_stream_destroy(out_);
-        out_ = nullptr;
-        target_.clear();
-        publishTarget();
+    struct ManagedLink {
+        Daemon* self = nullptr;
+        pw_proxy* proxy = nullptr;
+        spa_hook listener{};
+        uint32_t outPort = SPA_ID_INVALID;
+        uint32_t inPort = SPA_ID_INVALID;
+        bool internal = false;
+    };
+
+    static void onLinkRemoved(void* data) {
+        ManagedLink* link = static_cast<ManagedLink*>(data);
+        Daemon* self = link->self;
+        if (self->shuttingDown_) return;
+        auto& list = link->internal ? self->internalLinks_ : self->outputLinks_;
+        for (auto it = list.begin(); it != list.end(); ++it) {
+            if (it->get() != link) continue;
+            spa_hook_remove(&link->listener);
+            pw_proxy_destroy(link->proxy);
+            list.erase(it);
+            if (link->internal) {
+                self->linkedInternalSrc_ = {};
+                self->linkedInternalDst_ = {};
+            } else {
+                self->linkedOutputSrc_ = {};
+                self->linkedOutputDst_ = {};
+                self->linkedTargetId_ = SPA_ID_INVALID;
+            }
+            return;
+        }
+    }
+
+    std::unique_ptr<ManagedLink> createLink(uint32_t outNode, uint32_t outPort, uint32_t inNode, uint32_t inPort,
+                                            bool internal) {
+        pw_properties* props = pw_properties_new(
+            PW_KEY_LINK_OUTPUT_NODE, std::to_string(outNode).c_str(),
+            PW_KEY_LINK_OUTPUT_PORT, std::to_string(outPort).c_str(),
+            PW_KEY_LINK_INPUT_NODE, std::to_string(inNode).c_str(),
+            PW_KEY_LINK_INPUT_PORT, std::to_string(inPort).c_str(),
+            PW_KEY_OBJECT_LINGER, "false",
+            nullptr);
+        pw_proxy* proxy = static_cast<pw_proxy*>(
+            pw_core_create_object(core_, "link-factory", PW_TYPE_INTERFACE_Link, PW_VERSION_LINK, &props->dict, 0));
+        pw_properties_free(props);
+        if (!proxy) return nullptr;
+        auto link = std::make_unique<ManagedLink>();
+        link->self = this;
+        link->proxy = proxy;
+        link->outPort = outPort;
+        link->inPort = inPort;
+        link->internal = internal;
+        pw_proxy_add_listener(proxy, &link->listener, &proxyEventsTable(), link.get());
+        return link;
+    }
+
+    void clearLinks(std::vector<std::unique_ptr<ManagedLink>>& links) {
+        for (auto& link : links) {
+            spa_hook_remove(&link->listener);
+            pw_proxy_destroy(link->proxy);
+        }
+        links.clear();
+    }
+
+    bool dropLinksUsingPort(std::vector<std::unique_ptr<ManagedLink>>& links, uint32_t portId) {
+        bool dropped = false;
+        for (auto it = links.begin(); it != links.end();) {
+            if ((*it)->outPort == portId || (*it)->inPort == portId) {
+                spa_hook_remove(&(*it)->listener);
+                pw_proxy_destroy((*it)->proxy);
+                it = links.erase(it);
+                dropped = true;
+            } else {
+                ++it;
+            }
+        }
+        return dropped;
+    }
+
+    void syncInternalLinks() {
+        if (ownId_ == SPA_ID_INVALID || filterId_ == SPA_ID_INVALID) return;
+        const sa::StereoPorts src = sa::matchMonitorPorts(ports_, ownId_);
+        const sa::StereoPorts dst = sa::matchInputPorts(ports_, filterId_, false);
+        if (!src.valid() || !dst.valid()) return;
+        if (internalLinks_.size() == 2 && linkedInternalSrc_ == src && linkedInternalDst_ == dst) return;
+        clearLinks(internalLinks_);
+        linkedInternalSrc_ = {};
+        linkedInternalDst_ = {};
+        auto l = createLink(ownId_, src.left, filterId_, dst.left, true);
+        auto r = createLink(ownId_, src.right, filterId_, dst.right, true);
+        if (l) internalLinks_.push_back(std::move(l));
+        if (r) internalLinks_.push_back(std::move(r));
+        if (internalLinks_.size() == 2) {
+            linkedInternalSrc_ = src;
+            linkedInternalDst_ = dst;
+        }
+    }
+
+    void syncOutputLinks() {
+        if (filterId_ == SPA_ID_INVALID || target_.empty()) {
+            clearLinks(outputLinks_);
+            linkedOutputSrc_ = {};
+            linkedOutputDst_ = {};
+            linkedTargetId_ = SPA_ID_INVALID;
+            return;
+        }
+        uint32_t targetId = SPA_ID_INVALID;
+        for (const auto& entry : sinks_)
+            if (entry.second.name == target_) targetId = entry.first;
+        if (targetId == SPA_ID_INVALID) {
+            clearLinks(outputLinks_);
+            linkedOutputSrc_ = {};
+            linkedOutputDst_ = {};
+            linkedTargetId_ = SPA_ID_INVALID;
+            return;
+        }
+        const sa::StereoPorts src = sa::matchOutputPorts(ports_, filterId_);
+        const sa::StereoPorts dst = sa::matchInputPorts(ports_, targetId, true);
+        if (!src.valid() || !dst.valid()) return;
+        if (outputLinks_.size() == 2 && linkedTargetId_ == targetId && linkedOutputSrc_ == src &&
+            linkedOutputDst_ == dst)
+            return;
+        clearLinks(outputLinks_);
+        linkedOutputSrc_ = {};
+        linkedOutputDst_ = {};
+        linkedTargetId_ = SPA_ID_INVALID;
+        auto l = createLink(filterId_, src.left, targetId, dst.left, false);
+        auto r = createLink(filterId_, src.right, targetId, dst.right, false);
+        if (l) outputLinks_.push_back(std::move(l));
+        if (r) outputLinks_.push_back(std::move(r));
+        if (outputLinks_.size() == 2) {
+            linkedOutputSrc_ = src;
+            linkedOutputDst_ = dst;
+            linkedTargetId_ = targetId;
+        }
     }
 
     void publishTarget() {
@@ -424,15 +616,41 @@ private:
                     self->syncSeq_ = pw_core_sync(self->core_, PW_ID_CORE, 0);
                 }
             }
+        } else if (std::strcmp(type, PW_TYPE_INTERFACE_Port) == 0) {
+            const char* nidStr = spa_dict_lookup(props, PW_KEY_NODE_ID);
+            const char* dir = spa_dict_lookup(props, PW_KEY_PORT_DIRECTION);
+            if (!nidStr || !dir) return;
+            sa::PortInfo pi;
+            pi.id = id;
+            pi.nodeId = static_cast<uint32_t>(std::strtoul(nidStr, nullptr, 10));
+            if (const char* pidStr = spa_dict_lookup(props, PW_KEY_PORT_ID))
+                pi.portId = static_cast<uint32_t>(std::strtoul(pidStr, nullptr, 10));
+            if (const char* c = spa_dict_lookup(props, PW_KEY_AUDIO_CHANNEL)) pi.channel = c;
+            pi.input = std::strcmp(dir, "in") == 0;
+            pi.monitor = isTrue(spa_dict_lookup(props, PW_KEY_PORT_MONITOR));
+            self->ports_[id] = pi;
+            if (self->synced_) {
+                if (pi.nodeId == self->ownId_ || pi.nodeId == self->filterId_) self->syncInternalLinks();
+                if (pi.nodeId == self->filterId_ || self->sinks_.count(pi.nodeId)) self->syncOutputLinks();
+            }
         } else if (std::strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
             const char* cls = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
             const char* name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
             const char* serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
+            if (name && std::strcmp(name, kOutputName) == 0) {
+                self->filterId_ = id;
+                if (self->synced_) {
+                    self->syncInternalLinks();
+                    self->syncOutputLinks();
+                }
+                return;
+            }
             if (!cls || !name) return;
             if (std::strcmp(cls, "Audio/Sink") == 0) {
                 if (std::strcmp(name, kSinkName) == 0) {
                     self->ownId_ = id;
                     self->ownSerial_ = serial ? serial : "";
+                    if (self->synced_) self->syncInternalLinks();
                     return;
                 }
                 const char* priority = spa_dict_lookup(props, PW_KEY_PRIORITY_SESSION);
@@ -576,9 +794,35 @@ private:
         self->dropProbe(id);
         self->streams_.erase(id);
         self->streamTargets_.erase(id);
+        if (self->ports_.erase(id) > 0) {
+            if (self->dropLinksUsingPort(self->internalLinks_, id)) {
+                self->linkedInternalSrc_ = {};
+                self->linkedInternalDst_ = {};
+                if (self->synced_) self->syncInternalLinks();
+            }
+            if (self->dropLinksUsingPort(self->outputLinks_, id)) {
+                self->linkedOutputSrc_ = {};
+                self->linkedOutputDst_ = {};
+                self->linkedTargetId_ = SPA_ID_INVALID;
+                if (self->synced_) self->syncOutputLinks();
+            }
+        }
         if (id == self->ownId_) {
             self->ownId_ = SPA_ID_INVALID;
             self->ownSerial_.clear();
+            self->clearLinks(self->internalLinks_);
+            self->linkedInternalSrc_ = {};
+            self->linkedInternalDst_ = {};
+        }
+        if (id == self->filterId_) {
+            self->filterId_ = SPA_ID_INVALID;
+            self->clearLinks(self->internalLinks_);
+            self->clearLinks(self->outputLinks_);
+            self->linkedInternalSrc_ = {};
+            self->linkedInternalDst_ = {};
+            self->linkedOutputSrc_ = {};
+            self->linkedOutputDst_ = {};
+            self->linkedTargetId_ = SPA_ID_INVALID;
         }
         auto it = self->sinks_.find(id);
         if (it == self->sinks_.end()) return;
@@ -636,18 +880,16 @@ private:
         } else if (hasSink(defaultName_)) {
             want = defaultName_;
         }
-        if (want.empty()) {
-            destroyOutput();
-            return;
+        if (want != target_) {
+            target_ = want;
+            linkedTargetId_ = SPA_ID_INVALID;
+            publishTarget();
         }
-        adoptTarget(want);
-    }
-
-    void adoptTarget(const std::string& name) {
-        if (name != target_ || !out_) createOutput(name);
+        syncOutputLinks();
     }
 
     void shutdown() {
+        shuttingDown_ = true;
         if (metadata_) {
             unrouteAll();
             shutdownDone_ = false;
@@ -655,10 +897,16 @@ private:
             for (int i = 0; i < 20 && !shutdownDone_; ++i) pw_loop_iterate(pw_main_loop_get_loop(loop_), 50);
         }
         while (!probes_.empty()) dropProbe(probes_.begin()->first);
-        destroyOutput();
-        if (sink_) {
-            spa_hook_remove(&sinkListener_);
-            pw_stream_destroy(sink_);
+        clearLinks(outputLinks_);
+        clearLinks(internalLinks_);
+        if (filter_) {
+            spa_hook_remove(&filterListener_);
+            pw_filter_destroy(filter_);
+            filter_ = nullptr;
+        }
+        if (sinkProxy_) {
+            pw_proxy_destroy(sinkProxy_);
+            sinkProxy_ = nullptr;
         }
         if (metadata_) pw_proxy_destroy(reinterpret_cast<pw_proxy*>(metadata_));
         if (registry_) pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry_));
@@ -714,15 +962,29 @@ private:
         return t;
     }
 
+    static const pw_proxy_events& proxyEventsTable() {
+        static const pw_proxy_events t = [] {
+            pw_proxy_events e{};
+            e.version = PW_VERSION_PROXY_EVENTS;
+            e.removed = onLinkRemoved;
+            return e;
+        }();
+        return t;
+    }
+
     pw_main_loop* loop_ = nullptr;
     pw_context* context_ = nullptr;
     pw_core* core_ = nullptr;
     pw_registry* registry_ = nullptr;
     pw_metadata* metadata_ = nullptr;
-    pw_stream* sink_ = nullptr;
-    pw_stream* out_ = nullptr;
-    spa_hook coreListener_{}, registryListener_{}, metadataListener_{}, sinkListener_{}, outListener_{};
-    pw_stream_events sinkEvents_{}, outEvents_{};
+    pw_proxy* sinkProxy_ = nullptr;
+    pw_filter* filter_ = nullptr;
+    void* inFL_ = nullptr;
+    void* inFR_ = nullptr;
+    void* outFL_ = nullptr;
+    void* outFR_ = nullptr;
+    spa_hook coreListener_{}, registryListener_{}, metadataListener_{}, filterListener_{};
+    pw_filter_events filterEvents_{};
     spa_source* socketSource_ = nullptr;
     int listenFd_ = -1;
 
@@ -741,25 +1003,35 @@ private:
     std::map<uint32_t, StreamState> streams_;
     std::map<uint32_t, std::unique_ptr<Probe>> probes_;
     std::map<uint32_t, std::string> streamTargets_;
+    std::map<uint32_t, sa::PortInfo> ports_;
+    std::vector<std::unique_ptr<ManagedLink>> internalLinks_;
+    std::vector<std::unique_ptr<ManagedLink>> outputLinks_;
+    sa::StereoPorts linkedInternalSrc_{};
+    sa::StereoPorts linkedInternalDst_{};
+    sa::StereoPorts linkedOutputSrc_{};
+    sa::StereoPorts linkedOutputDst_{};
     std::string target_;
     std::string defaultName_;
     std::string configuredName_;
     uint32_t ownId_ = SPA_ID_INVALID;
+    uint32_t filterId_ = SPA_ID_INVALID;
+    uint32_t linkedTargetId_ = SPA_ID_INVALID;
     std::string ownSerial_;
     int syncSeq_ = -1;
     int syncRounds_ = 0;
     int shutdownSeq_ = -1;
     bool synced_ = false;
     bool shutdownDone_ = false;
+    bool shuttingDown_ = false;
 
-    sa::FrameRing ring_;
+    std::vector<float> work_;
+    uint32_t sampleRate_ = kDefaultRate;
     sa::Chain chain_;
     sa::Params params_;
     sa::Params pending_;
     std::mutex paramLock_;
     std::atomic<bool> hasPending_{false};
-    std::atomic<unsigned> underruns_{0}, overruns_{0};
-    bool primed_ = false;
+    std::atomic<unsigned> underruns_{0};
 };
 
 class VisualizerStream {

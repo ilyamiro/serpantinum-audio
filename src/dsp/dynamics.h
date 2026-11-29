@@ -86,6 +86,14 @@ public:
     static constexpr float kSafetyThresholdDb = -0.1f;
     static constexpr float kLookaheadMs = 5.0f;
     static constexpr float kReleaseMs = 50.0f;
+    static constexpr size_t kMaxPreallocCap = 2048;
+
+    Limiter() {
+        delay_.reserve(kMaxPreallocCap * 2);
+        dqIndex_.reserve(kMaxPreallocCap);
+        dqValue_.reserve(kMaxPreallocCap);
+        box_.reserve(kMaxPreallocCap);
+    }
 
     void setSampleRate(double rate) {
         rate_ = rate;

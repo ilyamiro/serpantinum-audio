@@ -217,6 +217,64 @@ int main() {
         const double gain = rmsDb(out, 72000, 0) - rmsDb(in, 72000, 0);
         check(std::fabs(gain) < 0.05, "turning dynamic eq off returns to flat", gain, 0.0);
     }
+    {
+        // Varying block sizes (simulating dynamic quantum switches) match fixed-block processing after ramp-in
+        sa::Params p;
+        p.gains[2] = 4.5f;
+        p.gains[5] = -3.0f;
+        p.balance = 0.2f;
+        p.dynamics = sa::Dynamics::Balanced;
+        auto fixed = makeChain(p);
+        auto varying = makeChain(p);
+        auto warm = tone(997, 0.4, 4800);
+        auto warmA = warm, warmB = warm;
+        process(fixed, warmA);
+        process(varying, warmB);
+        auto in = tone(997, 0.4, 48000);
+        auto outFixed = in;
+        auto outVar = in;
+        process(fixed, outFixed);
+        const size_t blocks[] = {128, 1024, 512, 2048, 256, 128, 2048, 64, 512, 17, 1024};
+        size_t off = 0, idx = 0;
+        while (off < outVar.size() / 2) {
+            const size_t n = std::min(blocks[idx++ % (sizeof blocks / sizeof blocks[0])], outVar.size() / 2 - off);
+            varying.process(outVar.data() + off * 2, n);
+            off += n;
+        }
+        double worst = 0;
+        for (size_t i = 0; i < outFixed.size(); ++i)
+            worst = std::max(worst, static_cast<double>(std::fabs(outFixed[i] - outVar[i])));
+        check(worst < 1e-6, "varying block sizes match fixed", worst, 0.0);
+    }
+    {
+        // Runtime sample rate changes preserve EQ gains and limiter safety threshold
+        sa::Params p;
+        p.gains[5] = 6.0f;
+        p.dynamics = sa::Dynamics::Off;
+        auto c = makeChain(p);
+        c.setSampleRate(44100.0);
+        const size_t frames = 88200;
+        std::vector<float> in(frames * 2);
+        for (size_t i = 0; i < frames; ++i) {
+            const float s = static_cast<float>(0.1 * std::sin(2.0 * M_PI * sa::Equalizer::kFreqs[5] * i / 44100.0));
+            in[2 * i] = in[2 * i + 1] = s;
+        }
+        auto out = in;
+        process(c, out);
+        const double gain = rmsDb(out, 44100, 0) - rmsDb(in, 44100, 0);
+        check(std::fabs(gain - 6.0) < 0.15, "rate change preserves +6 dB eq", gain, 6.0);
+
+        p.dynamicEq = true;
+        c.setParams(p);
+        c.setSampleRate(96000.0);
+        std::vector<float> hot(9600 * 2, 2.0f);
+        process(c, hot);
+        float peak = 0;
+        for (float s : hot) peak = std::max(peak, std::fabs(s));
+        const double safety = std::pow(10.0, sa::Limiter::kSafetyThresholdDb / 20.0);
+        check(peak <= safety + 1e-5 && peak > std::pow(10.0, sa::Limiter::kThresholdDb / 20.0) + 0.02,
+              "rate change keeps safety limiter", peak, safety);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

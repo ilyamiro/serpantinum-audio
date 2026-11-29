@@ -17,6 +17,7 @@ public:
         dynEq_.setSampleRate(rate);
         comp_.setSampleRate(rate);
         limiter_.setSampleRate(rate);
+        limiter_.setThresholdDb(params_.dynamics != Dynamics::Off ? Limiter::kThresholdDb : Limiter::kSafetyThresholdDb);
     }
 
     void setParams(const Params& p) {
