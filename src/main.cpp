@@ -44,6 +44,7 @@ constexpr const char* kTargetObjectKey = "target.object";
 constexpr const char* kTargetNodeKey = "target.node";
 constexpr uint32_t kDefaultRate = 48000;
 constexpr uint32_t kMaxBlockFrames = 32768;
+constexpr time_t kGraphGraceSec = 1;
 
 std::string envOr(const char* name, const std::string& fallback) {
     const char* v = std::getenv(name);
@@ -149,6 +150,7 @@ public:
         pushParams();
 
         if (!openSocket(loop)) return 1;
+        graceTimer_ = pw_loop_add_timer(loop, onGraceTimer, this);
 
         registry_ = pw_core_get_registry(core_, PW_VERSION_REGISTRY, 0);
         pw_registry_add_listener(registry_, &registryListener_, &registryEventsTable(), this);
@@ -183,9 +185,9 @@ private:
         if (metadata_ && configuredName_ == kSinkName)
             pw_metadata_set_property(metadata_, PW_ID_CORE, kConfiguredKey, nullptr, nullptr);
         refreshTarget();
-        for (auto& entry : streams_) route(entry.first);
         syncInternalLinks();
         syncOutputLinks();
+        updateRouting();
     }
 
     static void onCoreError(void* data, uint32_t id, int, int res, const char* message) {
@@ -277,8 +279,11 @@ private:
     static void onFilterProcess(void* data, spa_io_position* pos) { static_cast<Daemon*>(data)->process(pos); }
 
     static void onFilterState(void* data, pw_filter_state, pw_filter_state state, const char* error) {
-        (void)data;
+        Daemon* self = static_cast<Daemon*>(data);
         if (state == PW_FILTER_STATE_ERROR) std::fprintf(stderr, "serpantinum-audio: filter error: %s\n", error);
+        self->filterFailed_ = state == PW_FILTER_STATE_ERROR || state == PW_FILTER_STATE_UNCONNECTED;
+        if (self->filterFailed_ && !self->shuttingDown_) self->unrouteAll();
+        self->updateRouting();
     }
 
     static void queueEmpty(void* port, pw_buffer* b) {
@@ -455,22 +460,47 @@ private:
         Daemon* self = nullptr;
         pw_proxy* proxy = nullptr;
         spa_hook listener{};
+        spa_hook linkListener{};
         uint32_t outPort = SPA_ID_INVALID;
         uint32_t inPort = SPA_ID_INVALID;
         bool internal = false;
+        int state = PW_LINK_STATE_INIT;
     };
+
+    static void releaseLink(ManagedLink& link) {
+        spa_hook_remove(&link.linkListener);
+        spa_hook_remove(&link.listener);
+        pw_proxy_destroy(link.proxy);
+    }
+
+    static void onLinkInfo(void* data, const pw_link_info* info) {
+        ManagedLink* link = static_cast<ManagedLink*>(data);
+        if (!info) return;
+        if (info->state == PW_LINK_STATE_ERROR && link->state != PW_LINK_STATE_ERROR)
+            std::fprintf(stderr, "serpantinum-audio: link error: %s\n", info->error ? info->error : "unknown");
+        link->state = info->state;
+        link->self->updateRouting();
+    }
+
+    static void onLinkError(void* data, int, int, const char* message) {
+        ManagedLink* link = static_cast<ManagedLink*>(data);
+        if (link->state != PW_LINK_STATE_ERROR)
+            std::fprintf(stderr, "serpantinum-audio: link error: %s\n", message ? message : "unknown");
+        link->state = PW_LINK_STATE_ERROR;
+        link->self->updateRouting();
+    }
 
     static void onLinkRemoved(void* data) {
         ManagedLink* link = static_cast<ManagedLink*>(data);
         Daemon* self = link->self;
         if (self->shuttingDown_) return;
-        auto& list = link->internal ? self->internalLinks_ : self->outputLinks_;
+        const bool internal = link->internal;
+        auto& list = internal ? self->internalLinks_ : self->outputLinks_;
         for (auto it = list.begin(); it != list.end(); ++it) {
             if (it->get() != link) continue;
-            spa_hook_remove(&link->listener);
-            pw_proxy_destroy(link->proxy);
+            releaseLink(*link);
             list.erase(it);
-            if (link->internal) {
+            if (internal) {
                 self->linkedInternalSrc_ = {};
                 self->linkedInternalDst_ = {};
             } else {
@@ -478,6 +508,7 @@ private:
                 self->linkedOutputDst_ = {};
                 self->linkedTargetId_ = SPA_ID_INVALID;
             }
+            self->updateRouting();
             return;
         }
     }
@@ -502,29 +533,29 @@ private:
         link->inPort = inPort;
         link->internal = internal;
         pw_proxy_add_listener(proxy, &link->listener, &proxyEventsTable(), link.get());
+        pw_link_add_listener(reinterpret_cast<pw_link*>(proxy), &link->linkListener, &linkEventsTable(), link.get());
         return link;
     }
 
     void clearLinks(std::vector<std::unique_ptr<ManagedLink>>& links) {
-        for (auto& link : links) {
-            spa_hook_remove(&link->listener);
-            pw_proxy_destroy(link->proxy);
-        }
+        if (links.empty()) return;
+        for (auto& link : links) releaseLink(*link);
         links.clear();
+        updateRouting();
     }
 
     bool dropLinksUsingPort(std::vector<std::unique_ptr<ManagedLink>>& links, uint32_t portId) {
         bool dropped = false;
         for (auto it = links.begin(); it != links.end();) {
             if ((*it)->outPort == portId || (*it)->inPort == portId) {
-                spa_hook_remove(&(*it)->listener);
-                pw_proxy_destroy((*it)->proxy);
+                releaseLink(**it);
                 it = links.erase(it);
                 dropped = true;
             } else {
                 ++it;
             }
         }
+        if (dropped) updateRouting();
         return dropped;
     }
 
@@ -743,9 +774,50 @@ private:
         return false;
     }
 
+    static bool linksReady(const std::vector<std::unique_ptr<ManagedLink>>& links) {
+        if (links.size() != 2) return false;
+        for (const auto& link : links)
+            if (link->state != PW_LINK_STATE_PAUSED && link->state != PW_LINK_STATE_ACTIVE) return false;
+        return true;
+    }
+
+    bool graphReady() const {
+        return !filterFailed_ && ownId_ != SPA_ID_INVALID && filterId_ != SPA_ID_INVALID &&
+               linksReady(internalLinks_) && linksReady(outputLinks_);
+    }
+
+    // Streams move onto the sink only once the whole path to the output is up: sink, filter and every link
+    // negotiated. If the path breaks and is not back within the grace period, routed streams go back to the
+    // routing they had before, so they keep playing instead of falling silent inside the sink.
+    void updateRouting() {
+        if (!synced_ || shuttingDown_) return;
+        if (graphReady()) {
+            setGraceTimer(false);
+            for (auto& entry : streams_) route(entry.first);
+        } else {
+            setGraceTimer(true);
+        }
+    }
+
+    void setGraceTimer(bool armed) {
+        if (!graceTimer_ || armed == graceArmed_) return;
+        timespec value{kGraphGraceSec, 0};
+        pw_loop_update_timer(pw_main_loop_get_loop(loop_), graceTimer_, armed ? &value : nullptr, nullptr, false);
+        graceArmed_ = armed;
+    }
+
+    static void onGraceTimer(void* data, uint64_t) {
+        Daemon* self = static_cast<Daemon*>(data);
+        self->graceArmed_ = false;
+        if (self->shuttingDown_ || self->graphReady()) return;
+        self->unrouteAll();
+        self->syncInternalLinks();
+        self->syncOutputLinks();
+    }
+
     void route(uint32_t id) {
         auto it = streams_.find(id);
-        if (it == streams_.end() || !metadata_) return;
+        if (it == streams_.end() || !metadata_ || !graphReady()) return;
         StreamState& s = it->second;
         if (s.routed || s.pinned) return;
         const auto pinned = streamTargets_.find(id);
@@ -779,6 +851,7 @@ private:
         if (isOwnTarget(v)) {
             s.routed = true;
             s.pinned = false;
+            updateRouting();
         } else if (isOtherSink(v)) {
             s.routed = false;
             s.pinned = true;
@@ -807,6 +880,7 @@ private:
                 if (self->synced_) self->syncOutputLinks();
             }
         }
+        if ((id == self->ownId_ || id == self->filterId_) && !self->shuttingDown_) self->unrouteAll();
         if (id == self->ownId_) {
             self->ownId_ = SPA_ID_INVALID;
             self->ownSerial_.clear();
@@ -890,6 +964,10 @@ private:
 
     void shutdown() {
         shuttingDown_ = true;
+        if (graceTimer_) {
+            pw_loop_destroy_source(pw_main_loop_get_loop(loop_), graceTimer_);
+            graceTimer_ = nullptr;
+        }
         if (metadata_) {
             unrouteAll();
             shutdownDone_ = false;
@@ -967,6 +1045,17 @@ private:
             pw_proxy_events e{};
             e.version = PW_VERSION_PROXY_EVENTS;
             e.removed = onLinkRemoved;
+            e.error = onLinkError;
+            return e;
+        }();
+        return t;
+    }
+
+    static const pw_link_events& linkEventsTable() {
+        static const pw_link_events t = [] {
+            pw_link_events e{};
+            e.version = PW_VERSION_LINK_EVENTS;
+            e.info = onLinkInfo;
             return e;
         }();
         return t;
@@ -986,6 +1075,7 @@ private:
     spa_hook coreListener_{}, registryListener_{}, metadataListener_{}, filterListener_{};
     pw_filter_events filterEvents_{};
     spa_source* socketSource_ = nullptr;
+    spa_source* graceTimer_ = nullptr;
     int listenFd_ = -1;
 
     struct StreamState {
@@ -1023,6 +1113,8 @@ private:
     bool synced_ = false;
     bool shutdownDone_ = false;
     bool shuttingDown_ = false;
+    bool filterFailed_ = false;
+    bool graceArmed_ = false;
 
     std::vector<float> work_;
     uint32_t sampleRate_ = kDefaultRate;
