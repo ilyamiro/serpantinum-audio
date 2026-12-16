@@ -1,3 +1,7 @@
+### 0.4.2
+
+- fix: move streams onto the sink only once the output path is up and restore them when it breaks
+
 ### 0.4.1
 
 - fix: process audio in-graph with pw_filter so dynamic quantum changes do not drop out
